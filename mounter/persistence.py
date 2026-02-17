@@ -1,75 +1,71 @@
 
+from .params import OBJECT_PATH
+from typing import Dict, List, Tuple, Callable
+from contextvars import ContextVar
+from contextlib import asynccontextmanager
+from .workspace import Desk, tool
+from pathlib import Path
+from time import time
+
 import json
-import time
-from typing import List, Dict
-from mounter.path import Path
-from mounter.workspace import Module
-from mounter.operation.loop import AsyncioLoop
 
-def persistenceTypeId(obj):
-	l : List[type] = list(type(obj).mro())[:-1]
-	l.reverse()
-	return "/".join(f"{k.__module__}.{k.__name__}" for k in l)
+PERSIST_PATH = ContextVar("PERSIST_PATH")
 
-class Persistence(Module):
-	"""
-	This module provides a persistent data store which is periodically reset.
-	"""
-	def __init__(self, context) -> None:
-		super().__init__(context)
-		assert AsyncioLoop not in self.ws, (
-			"""
-When depending on both persistence and asyncio, please specify persistence as a dependency first.
-"""
-		)
-		self._file : Path = None
-		self._root : dict = None
-		self.__self_id = persistenceTypeId(self)
+JSONObject = str | int | float | Dict[str,'JSONObject'] | List['JSONObject'] | bool | None
+
+class Store(Desk):
+	def __init__(self, data : Dict[str,Dict[str,JSONObject]]):
+		self.__data = data
 	
-	def setPersistenceFile(self, file : Path):
-		assert self._file is None, "Persistence file may not be set more than once!"
-		self._file = file
-	
-	def _loadPersistenceFile(self):
-		assert self._root is None
-		currentTime = time.time()
-
-		reset = True
+	@asynccontextmanager
+	async def setup():
+		file = PERSIST_PATH.get(default=None)
+		if file is None:
+			file = OBJECT_PATH.get().joinpath("persist.json")
 		
-		if self._file.isFile():
-			with self._file.open("r",encoding="utf-8") as input:
-				data : dict = json.load(input)
+		data = None
+		if file.exists():
+			with file.open("rt", encoding="utf-8") as i:
+				data : JSONObject = json.load(i) # Prefer lossless.
+			
+			assert isinstance(data,dict), f"{file}: Expected a JSON dictionary."
 
-			oldestAllowedTime = currentTime - 60 * 60 * 24 * 30
-
-			if oldestAllowedTime < data[self.__self_id]["created"]:
-				reset = False
+			oldestAllowedTime = time() - 60 * 60 * 24 * 30
+			if data[__file__]["created"] < oldestAllowedTime:
+				data = None
 		
-		if reset:
-			self._root = dict()
-			self._root[self.__self_id] = {
-				"created" : currentTime
-			}
-		else:
-			self._root = data
-	
-	def _savePersistenceFile(self):
-		assert self._root is not None
-		s = json.dumps(self._root,ensure_ascii = False,sort_keys = True,separators=(',', ':'))
-		with self._file.open("w",encoding="utf-8") as output:
-			output.write(s)
-		self._root = None
-	
-	def lookup(self, obj : Module) -> Dict:
-		assert self._root is not None
-		id = persistenceTypeId(obj)
-		if id not in self._root:
-			self._root[id] = dict()
-		return self._root[id]
-	
-	def run(self):
-		self._loadPersistenceFile()
+		if data is None:
+			data : Dict[str, Dict[str,JSONObject]] = {__file__:{"created": time()}}
+		
 		try:
-			self._downstream()
+			yield Store(data)
 		finally:
-			self._savePersistenceFile()
+			for k in tuple(k for (k,v) in data.items() if len(v) == 0):
+				del data[k]
+			
+			data[__file__]["modified"] = time()
+
+			file.parent.mkdir(exist_ok=True,parents=True)
+
+			with file.open("wt", encoding="utf-8") as o:
+				o.write(json.dumps(data,ensure_ascii = False,sort_keys = True,indent="\t", allow_nan=False))
+	
+	@tool
+	def __getitem__(self, key : str) -> Dict[str,JSONObject]:
+		val = self.__data.get(key,default=None)
+		if val is None:
+			self.__data[key] = val = {}
+		return val
+
+def filterObject(d : JSONObject, f : Callable[[JSONObject],bool]):
+	"""
+	Recursively removes all object fields from the given JSONObject that match the given predicate.
+	"""
+	if isinstance(d,List | Tuple):
+		for v in d:
+			filterObject(v,f)
+	if isinstance(d,Dict):
+		for v in d.values():
+			filterObject(v, f)
+		for k in [k for (k,v) in d.items() if f(v)]:
+			del d[k]

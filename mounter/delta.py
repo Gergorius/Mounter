@@ -1,220 +1,316 @@
 
+from typing import Dict, TypeVar, Tuple, override, overload, Coroutine, Set
 import hashlib
-from typing import Dict, Type
-from mounter.path import Path, PathSet, PathLike
-from mounter.workspace import Module, Workspace
-from mounter.persistence import Persistence
-from mounter.operation.completion import *
-from mounter.operation.parallel import Parallel
-from mounter.operation import *
+import asyncio
+import os
+from pathlib import PurePath, Path
 
-TYPE_NONE = b''
-TYPE_FILE = b'f'
-TYPE_DIR = b'd'
+from workspace import Desk, tool
+from contextlib import asynccontextmanager
+from persistence import Store, JSONObject, filterObject
 
-class PathCheckObject():
-	def __init__(self, checker : 'FileDeltaChecker', path : PathLike, store : Dict[str,object]) -> None:
-		self.checker = checker
-		self.path = path
-		self.store = store
-		self.refreshTask = None
-		self.subpaths = ()
-		self.revisions : Dict[object,int] = dict()
-		if "id" in self.store and "hash" in self.store:
-			self.revisions[self.store["hash"]] = self.store["id"]
-		
-	def getPathType(self,flags = ()) -> bytes:
-		if "deleted" in flags:
-			return TYPE_NONE
-		if self.path.isFile():
-			return TYPE_FILE
-		if self.path.isDirectory():
-			return TYPE_DIR
-		return TYPE_NONE
-	
-	async def __formatTypeAndName(self):
-		return self.getPathType(flags = ("exists",)) + b'\0' + self.path.getName().encode()
-
-	async def __formatPathAndHash(self):
-		return str(self.path).encode() + b'\0' + (await self.getHash(flags = ("exists",))).encode()
-
-	def __computeFileHash(self):
-		dig = hashlib.md5()
-		self.subpaths = ()
-		with self.path.open("r") as input:
-			while True:
-				buf = input.read(0x100000)
-				if len(buf) == 0:
-					break
-				dig.update(buf)
-		return dig.hexdigest()
-
-	async def __refreshPathHash(self,flags = ()):
-		self.subpaths = ()
-		t = self.getPathType(flags)
-		if t == TYPE_NONE:
-			self.subpaths = ()
-			self.store["time"] = None
-			self.store["hash"] = None
-			return
-		md = self.store.get("time",...)
-		fmd = self.path.getModifiedTime()
-		if fmd == md:
-			return
-		if t == TYPE_FILE:
-			fhs = await self.checker.ws[Parallel].callInBackground(self.__computeFileHash)
-		if t == TYPE_DIR:
-			dig = hashlib.md5()
-			self.subpaths = tuple(p for p in self.path.getChildren(deterministic = True) if self.checker.isFileRelevant(p))
-			tasks = [fftask(self.checker.lookupCheckerByPath(p).__formatTypeAndName()) for p in self.subpaths]
-			for t in tasks:
-				dig.update(b'\0')
-				dig.update(await t)
-			fhs = dig.hexdigest()
-		self.store["hash"] = fhs
-		self.store["time"] = fmd
-	
-	async def __refreshSetHash(self, flags = ()):
-		self.subpaths = tuple(p for p in self.path.findAll(deterministic = True) if self.checker.isFileRelevant(p))
-		dig = hashlib.md5()
-		tasks = [fftask(self.checker.lookupCheckerByPath(p).__formatPathAndHash()) for p in self.subpaths]
-		for t in tasks:
-			dig.update(b'\0')
-			dig.update(await t)
-		self.store["hash"] = dig.hexdigest()
-
-	async def __refreshHashAndVersion(self, flags = ()):
-		oldSubpaths = self.subpaths
-		if isinstance(self.path,PathSet):
-			await self.__refreshSetHash(flags)
-		if isinstance(self.path,Path):
-			await self.__refreshPathHash(flags)
-
-		vn = self.revisions.get(self.store["hash"], None)
-		if vn is None:
-			self.store.pop("id",None)
-		else:
-			self.store["id"] = vn
-		
-		if oldSubpaths is not self.subpaths:
-			for p in (k for k in oldSubpaths if k not in self.subpaths):
-				ch = self.checker.lookupCheckerByPath(p)
-				ch.hintDeleted()
-
-	async def __refresh(self, flags = ()):
+def compute_file_hash(path : Path):
+	dig = hashlib.md5()
+	buf = memoryview(bytearray(0x10000))
+	with path.open("rb") as input:
 		while True:
-			rt = self.refreshTask
-			if rt is None:
-				rt = Task(self.__refreshHashAndVersion(flags = flags))
-				self.refreshTask = rt
-			if rt.done():
+			read = input.readinto(buf)
+			if read == 0:
+				break
+			dig.update(buf[:read])
+	return dig.digest()
+
+class Checker():
+	def __init__(self, checker : 'FileDeltaChecker', store : Dict[str,JSONObject]) -> None:
+		self._checker = checker
+		self._store = store
+		self._revisions : Dict[object,int] = dict()
+		self._task : asyncio.Task = None
+		if "id" in self._store:
+			self._revisions[self._store.get("hash",None)] = self._store["id"]
+	
+	async def _computeHash(self):
+		raise NotImplementedError()
+
+	async def _updateHashAndVersion(self):
+		self._store["id"] = None
+		await self._computeHash()
+		h = self._store.get("hash",None)
+		if h in self._revisions:
+			self._store["id"] = self._revisions[h]
+
+	def _refreshLater(self):
+		"""
+		Starts refreshing without waiting for the result.
+		"""
+		if self._task is None:
+			self._task = self._checker._createTask(self._computeHash())
+	
+	async def _refresh(self):
+		while True:
+			self._refreshLater()
+			if self._task.done():
+				self._task.result()
 				return
-			await rt
-
-	async def getHash(self, flags = ()) -> str:
-		await self.__refresh(flags = flags)
-		return self.store["hash"]
-
-	async def getVersion(self):
-		await self.__refresh()
-		assert "hash" in self.store, "Cannot get version for file that does not exist!"
-		vn = self.store.get("id",None)
-		if vn is None: # Assign a new vn if absent.
-			vn = self.checker._newVersion(self)
-			self.revisions[self.store["hash"]] = vn
-			self.store["id"] = vn
-		return vn
+			await asyncio.shield(self._task)
+			# At this point it is possible that _clear has cleared the task.
+			# We must ensure we only return when a completed task is present.
 	
-	async def testVersion(self, version : int):
-		await self.__refresh()
-		return self.store.get("id",None) == version
+	async def _checkVersion(self, version : int):
+		await self._refresh()
+		return self._revisions.get(self._store.get("hash",None), None) == version
 
-	def refreshing(self):
-		return (self.refreshTask is not None) and (not self.refreshTask.done())
+	async def _getVersion(self):
+		await self._refresh()
+		h = self._store.get("hash", None)
+		if h not in self._revisions:
+			self._revisions[h] = self._checker._reserveVersion()
+		return self._revisions[h]
 
-	def clear(self):
-		assert not self.refreshing()
-		self.refreshTask = None
-		if isinstance(self.path,PathSet):
-			for p in self.subpaths:
-				self.checker.lookupCheckerByPath(p).clear()
+	def _getAllVersions(self):
+		return self._revisions.values()
 	
-	def hintDeleted(self):
-		aggressiveTask(self.__refresh(flags = ("deleted",)))
-
-class FileDeltaChecker(Module):
-	def __init__(self, context: Workspace) -> None:
-		super().__init__(context)
-		self.ws.add(Persistence)
-		self.ws.add(Parallel)
+	def _clear(self):
+		self._task.cancel("Checker is being cleared.")
+		self._task = None
 	
-	def _newVersion(self, checker : PathCheckObject):
-		c = self.__counter
-		self.__idmap[c] = checker
-		self.__counter += 1
-		return c
+	def __hash__(self):
+		return id(self)
+	
+	def __eq__(self, value):
+		return self is value
+
+class PathChecker(Checker):
+	def __init__(self, checker, store, path : Path):
+		super().__init__(checker, store)
+		self._subpaths = ()
+		self._globCheckers = {}
+		self._observingGlobCheckers : Set[GlobChecker] = {}
+		self._path = path
+		self._byteHash = None
+	
+	@override
+	async def _computeHash(self):
+
+		if not self._path.exists():
+			self._subpaths = ()
+			self._byteHash = None
+			self._store["time"] = None
+			self._store["hash"] = None
+			return
+		
+		fmt = os.path.getmtime(self._path)
+		if "hash" in self._store and self._store.get("time",None) == fmt:
+			return
+		
+		if self._path.is_dir():
+
+			dig = hashlib.md5(usedforsecurity=False)
+			self.__subpaths = tuple(sorted(p for p in self._path.iterdir() if not self._checker._isIgnored(p)))
+
+			for p in self.__subpaths:
+				if p.is_dir():
+					dig.update(b'\1')
+					dig.update(p.name.encode("utf-8"))
+				elif p.is_file():
+					dig.update(b'\0')
+					dig.update(p.name.encode("utf-8"))
+				else:
+					# Errors should never pass silently.
+					raise Exception("Paths other than directories or files are unsupported.")
+			
+			self._byteHash = b'\1' + dig.digest()
+			self._store["hash"] = self._byteHash.hex()
+		
+		elif self._path.is_file():
+
+			self._byteHash = b'\0' + await asyncio.get_event_loop().run_in_executor(None,compute_file_hash,self._path)
+			self._store["hash"] = self._byteHash.hex()
+		
+		else:
+			raise Exception("Paths other than directories or files are unsupported.")
+		
+		self._store["time"] = fmt
+	
+	async def _getHash(self) -> bytes:
+		"""
+		Returns the hash code of the state of the File/Directory.
+		This method may only be used when the Path is known to exist.
+
+		It is additionally made sure that when this coroutine returns there is no clearing in progress.
+		"""
+		await self._refresh()
+		if self._byteHash is None:
+			self._byteHash = bytes.fromhex(self._store["hash"])
+		return self._byteHash
+	
+	def _getGlobChecker(self, glob : str) -> GlobChecker:
+		if glob not in self._globCheckers:
+			if "globs" not in self._store:
+				self._store["globs"] = {}
+			d = self._store["globs"]
+			if glob not in d:
+				d[glob] = {}
+			self._globCheckers[glob] = GlobChecker(d[glob],self,glob)
+		return self._globCheckers[glob]
+	
+	@override
+	def _clear(self):
+		super()._clear()
+		for g in self._observingGlobCheckers:
+			g._clear()
+		self._observingGlobCheckers.clear()
+
+class GlobChecker(Checker):
+	def __init__(self, store, pathChecker : PathChecker, glob : str):
+		super().__init__(pathChecker._checker, store)
+		self._path = pathChecker._path
+		self._glob = glob
+	
+	@override
+	async def _computeHash(self):
+		
+		dig = hashlib.md5(usedforsecurity=False)
+		checkers = [
+			self._checker._lookupCheckerByPath(p.absolute())
+			for p in self._path.glob(self._glob) if not self._checker._isIgnored(p)
+		]
+		for c in checkers:
+			c._refreshLater()
+
+		checkers.sort(key = lambda c: c._path)
+		
+		for c in checkers:
+			if c._path.anchor == self._path.anchor:
+				dig.update(c._path.relative_to(self._path, walk_up=True).as_posix().encode())
+			else:
+				dig.update(c._path.as_posix().encode())
+			dig.update(b'\0')
+			dig.update(await c._getHash())
+			c._observingGlobCheckers.add(self) # Safe to add here. See doc for _getHash.
+		
+		self._store["hash"] = dig.hexdigest()
+
+class FileDeltaChecker(Desk):
+	"""
+	For the purposes of this documentation a "PathSet" is an absolute path
+	optionally paired with a glob pattern.
+
+	The state of a PathSet is defined the following way:
+	- For a Path that does not exist, an unspecified special state.
+	- For a Path pointing to a file, the content of the file.
+	- For a Path pointing to a directory, the list of file and subdirectory names.
+	- For a Path & glob pattern pair, the combination of the state of all live paths matched by the pattern.
+
+	Regardless of which one applies, several special paths are excluded from all states. (Notably __pycache__ paths.)
+
+	FileDeltaChecker associates with each absolute PathSet's each observed state a unique version number.
+	The version number can be queried using the *query* method. A version number is considered live
+	if the corresponding PathSet's state is paired with the version number.
+
+	The live-ness of a version number can be queried using the *test* method.
+
+	The FileDeltaChecker object caches all queries. Changes to a PathSet's state after it has
+	already been queried may or may not be visible.
+	"""
 	
 	__ignored = [
-		PathSet("**/__pycache__/**"),
-		PathSet("**/.git/**")
+		"__pycache__",
+		".git"
 	]
 
-	def isFileRelevant(self, path : Path):
-		return not any(path in i for i in FileDeltaChecker.__ignored)
-	
-	def run(self):
-		self.__checkers : Dict[Path,PathCheckObject] = dict()
-		self.__data = self.ws[Persistence].lookup(self)
+	def __init__(self, data : Dict[str,JSONObject], taskGroup : asyncio.TaskGroup = None):
+		
+		self.__checkers : Dict[Path,PathChecker] = dict()
+		self.__checkersByVersion : Dict[int,PathChecker] = dict()
+		self.__data = data
+		self.__taskGroup = taskGroup
+
 		if "items" not in self.__data:
-			self.__data["items"] = dict()
-		self.__counter = self.__data.get("counter",0)
-		self.__items : Dict[str,Dict] = self.__data["items"]
-		self.__idmap : Dict[int,PathCheckObject] = dict()
-		for (pathstr,store) in self.__items.items():
-			idv = store.get("id",None)
-			if idv is not None:
-				path = self.__sanitizeQuery(PathSet(pathstr))
-				pco = PathCheckObject(self, path, store)
-				self.__checkers[path] = pco
-				self.__idmap[idv] = pco
-		try:
-			self._downstream()
-		finally:
-			for key in [key for (key,value) in self.__items.items() if len(value) == 0]:
-				self.__items.pop(key)
-			self.__data["counter"] = self.__counter
-			self.__checkers = None
-			self.__items = None
-			self.__data = None
+			self.__data["items"] = {}
+		
+		self.__items : Dict[str,Dict[str,JSONObject]] = self.__data["items"]
+
+		for (k,v) in self.__items.items():
+			pc = None
+			if "id" in v or "globs" in v:
+				pc = self._lookupCheckerByPath(Path(k))
+				for v in pc._getAllVersions():
+					self.__checkersByVersion[v] = pc
+				for (g,d) in v.get("globs",{}).items():
+					if "id" in d:
+						gc = pc._getGlobChecker(g)
+						for v in gc._getAllVersions():
+							self.__checkersByVersion[v] = gc
 	
-	def lookupCheckerByPath(self, path : PathLike):
+	@asynccontextmanager
+	async def setup():
+		store = await Store.init()
+		tg = asyncio.TaskGroup()
+		dc = FileDeltaChecker(store[__file__], tg)
+		try:
+			async with tg:
+				yield dc
+		finally:
+			dc.__finalize()
+
+	def _createTask(self, coro : Coroutine) -> asyncio.Task:
+		if self.__taskGroup is None:
+			return asyncio.create_task(coro)
+		else:
+			return self.__taskGroup.create_task(coro)
+
+	def _isIgnored(self, path : Path):
+		return any(i in path.parts for i in FileDeltaChecker.__ignored)
+
+	def _reserveVersion(self, ch : Checker):
+		v = self.__data.get("counter",None)
+		self.__data["counter"] = v + 1
+		self.__checkersByVersion[v] = ch
+		return v
+
+	def __finalize(self):
+		filterObject(self.__data, lambda o: o in [{},None])
+		self.__checkers = None
+		self.__items = None
+		self.__data = None
+	
+	def _lookupCheckerByPath(self, path : Path):
 		pco = self.__checkers.get(path,None)
 		if pco is None:
 			key = str(path)
 			store = self.__items.get(key, None)
 			if store is None:
 				self.__items[key] = store = dict()
-			self.__checkers[path] = pco = PathCheckObject(self, path, store)
+			self.__checkers[path] = pco = PathChecker(self,store,path)
 		return pco
 	
-	def __sanitizeQuery(self, path: PathLike):
-		if isinstance(path,PathSet) and path.isSingleton():
-			path = path.getRoot()
-		return path
+	def _lookupCheckerByPathAndGlob(self, path : Path, glob : str):
+		return self._lookupCheckerByPath(path)._getGlobChecker(glob)
 	
-	def query(self, path: PathLike):
-		path = self.__sanitizeQuery(path)
-		ch = self.lookupCheckerByPath(path)
-		return ch.getVersion()
+	@tool
+	async def query(self, path: Path, glob : str = ...):
+		path = Path(path).absolute()
+		if glob is ...:
+			checker = self._lookupCheckerByPath(path)
+		else:
+			checker = self._lookupCheckerByPathAndGlob(path, glob)
+		return await checker._getVersion()
 	
+	@tool
 	async def test(self, version : int):
-		checker = self.__idmap.get(version,None)
-		return checker is not None and await checker.testVersion(version)
-
-	def clear(self, path: PathLike):
-		path = self.__sanitizeQuery(path)
-		ch = self.lookupCheckerByPath(path)
-		ch.clear()
-
-def manifest() -> Type[FileDeltaChecker]:
-	return FileDeltaChecker
+		c = self.__checkersByVersion.get(version,None)
+		return c is not None and await c._checkVersion(version)
+	
+	@tool
+	def clear(self, path : Path):
+		"""
+		Clears the cache for the specified path.
+		The next query on the path will re-evaluate the state.
+		An exception will be thrown in any query happening concurrently.
+		"""
+		path = Path(path).absolute()
+		pco = self.__checkers.get(path,None)
+		if pco is not None:
+			pco._clear()
+	

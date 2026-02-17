@@ -1,148 +1,132 @@
 
-from typing import Any, Dict, List, final, Final, TypeVar, Type
+from typing import Generic, Type, TypeVar, List, ParamSpec, Callable, AsyncContextManager, Coroutine, Self, Concatenate
+from functools import wraps
+from contextvars import ContextVar
+from contextlib import AsyncExitStack
+from asyncio import current_task, TaskGroup
+import asyncio
 
-class ModuleInitContext():
-	def __init__(self, workspace : 'Workspace') -> None:
-		self._workspace = workspace
+from .exceptions import MounterException
 
-class Module():
-	key : Any
+P = ParamSpec("P")
+T = TypeVar("T")
 
-	def __new__(cls, contextArg = ...) -> None:
-		if contextArg is ...:
-			return cls
-		else:
-			return super().__new__(cls)
+_WORKSPACE : ContextVar[Workspace] = ContextVar("Workspace")
 
-	def __init__(self, context : ModuleInitContext) -> None:
-		self.ws : Final[Workspace] = context._workspace
+class _WorkspaceExitStack(AsyncExitStack):
+	def pop_all(self):
+		raise Exception("pop_all is disabled.")
 
-	def __init_subclass__(cls) -> None:
-		if "key" not in cls.__dict__:
-			setattr(cls,"key",cls)
-		pass
-
-	def _downstream(self):
-		"""
-		Call this to run downstream modules.
-		"""
-		self.ws.run()
-
-	def run(self):
-		"""
-		In the execution phase, run() is invoked for all modules in dependency order.
-		That is, all dependencies have been ran before this is invoked.
-		"""
-		pass
-
-	@final
-	@classmethod
-	def manifest(cls):
-		return cls
-
-class AppendHook():
-	def __init__(self,fnc,mod : Module) -> None:
-		self.run = fnc
-		self.parent = mod
-
-class Workspace:
-	'''
-	A flow controller between a set of dependent 'Modules'.
-	Workspace has two phases. Discovery and Execution phase.
-
-	When created, the workspace is initially in discovery phase.
-	Use the add() and use() functions to register modules.
-
-	In Discovery phase, modules are added to the workspace, and are
-	topologically sorted into a list, such that each module occurs
-	before any of it's dependents.
-
-	Execution phase begins when run() is invoked on the Workspace.
-	No more modules may be added beyond this point.
-
-	In Execution phase, run() is invoked for all modules in the order they
-	appear in the list. Modules may also opt to do a cleanup action after all their dependents have run.
-	'''
-	T = TypeVar("T",bound = Module)
-
+class Workspace(AsyncContextManager):
 	def __init__(self):
-		self.__activeModules : Dict[object,Module] = {}
-		self.__inactiveModules : Dict[object,type] = {}
-		self.__topology : List[Module] = []
-		self.__topologyIndex : int = 0
-		self.__runningModule = None
-		pass
+		self.__exitStack = _WorkspaceExitStack()
+		self.__taskGroup = TaskGroup()
+		self.__isExiting = False
 	
-	def __getitem__(self,mod : Type[T]) -> T:
-		'''Fetch a specific module.'''
-		mod = mod.manifest()
-		realMod = self.__activeModules[mod.key]
-		assert realMod is not None
-		return realMod
+	async def __aenter__(self):
+		if _WORKSPACE.get(default=None) is not None:
+			raise MounterException("Already in a workspace.")
+		self.__task = current_task()
+		await self.__taskGroup.__aenter__()
+		self.__exitStack.enter_context(_WORKSPACE.set(self))
+		return self
 	
-	def __contains__(self,mod : Type[T]) -> bool:
-		mod = mod.manifest()
-		if mod.key in self.__activeModules:
-			modInstance = self.__activeModules[mod.key]
-			if isinstance(modInstance,mod):
-				return True
-		return False
+	async def __aexit__(self, *args, **kwargs):
+		self.__isExiting = True
+		self.__exitStack.push_async_exit(self.__taskGroup)
+		return await self.__exitStack.__aexit__(*args, **kwargs)
+	
+	def isInMainTask(self):
+		return current_task() is self.__task
+	
+	def getExitStack(self) -> AsyncExitStack:
+		assert self.isInMainTask(), "Exit stack should only be used in the task that spawned it."
+		return self.__exitStack
+	
+	def getTaskGroup(self):
+		"""
+		Returns the top level task group of the workspace.
+		This task group will be the first to be closed in the context stack.
+		"""
+		return self.__taskGroup
+	
+	def isExiting(self):
+		return self.__isExiting
 
-	def getCurrentExecutingModule(self):
-		'''Returns the module which is currently running. Used for debugging.'''
-		return self.__runningModule
+def getWorkspace():
+	"""
+	Returns the active workspace instance.
+	"""
+	return _WORKSPACE.get()
+
+class Desk(Generic[P]):
+	def __init_subclass__(cls):
+		cls.__desk : ContextVar[List[Self]] = ContextVar(f"{cls.__name__} desk")
 	
-	def run(self):
-		'''Begin or continue executing modules.'''
-		mc = self.__runningModule
-		while self.__topologyIndex < len(self.__topology):
-			module = self.__topology[self.__topologyIndex]
-			self.__topologyIndex += 1
-			if isinstance(module,AppendHook):
-				self.__runningModule = module.parent
-			else:
-				self.__runningModule = module
-			module.run()
-		self.__runningModule = mc
-	
-	def use(self,mod : Type[T]):
-		'''
-		Register the specific module as a non-default implementation.
-		The module is only activated when any of it's dependents are activated.
-		'''
-		mod = mod.manifest()
-		assert issubclass(mod, Module), "Only subclasses of Module are accepted!"
-		key = mod.key
-		assert key is not None, "key may not be None"
-		assert key not in self.__inactiveModules and key not in self.__activeModules, \
-			"use() or add() was already invoked for this module!"
-		self.__inactiveModules[key] = mod
-		return mod
-	
-	def append(self, fnc):
-		'''
-		Append a custom function to be executed directly after the run invocation of currently active modules.
-		Can be used both in the discovery and execution phase. The function receives no arguments.
-		'''
-		self.__topology.append(AppendHook(fnc, self.__runningModule))
-	
-	def add(self,mod : Type[T]) -> T:
-		'''
-		Register and activate the specific module.
-		The module instance is returned.
-		'''
-		mod = mod.manifest()
-		assert self.__topologyIndex == 0, "Cannot add modules after run is called!"
-		assert issubclass(mod, Module), "Only subclasses of Module are accepted!"
-		key = mod.key
-		assert key is not None, "key may not be None"
-		if key in self.__activeModules:
-			assert self.__activeModules[key] is not None, f"Recursive call to add() with key {key}!"
-			return self.__activeModules[key]
+	def setup(*args : P.args, **kwargs : P.kwargs) -> AsyncContextManager[Self]:
+		"""
+		This should return an asynchronous context manager which yields
+		an instance of the class.
+		"""
+		raise NotImplementedError()
+
+	@classmethod
+	async def init(cls, *args : P.args, **kwargs : P.kwargs) -> Self:
+		ws = getWorkspace()
+		assert not ws.isExiting() and ws.isInMainTask()
+		l : List[Self] | None = cls.__desk.get(default=None)
+		if l is None:
+			stack = ws.getExitStack()
+			l = []
+			stack.enter_context(cls.__desk.set(l))
+
+			context_manager : AsyncContextManager[Self] = cls.setup(*args, **kwargs)
+			x = await stack.enter_async_context(context_manager)
+
+			l.append(x)
+			stack.callback(l.clear)
 		else:
-			mod = self.__inactiveModules.pop(key, mod)
-			self.__activeModules[key] = None
-			ins = mod(ModuleInitContext(self))
-			self.__topology.append(ins)
-			self.__activeModules[key] = ins
-			return ins
+			assert len(args) + len(kwargs) == 0, "Cannot call init with arguments after it was already initialized."
+			x, = l
+		
+		return x
+	
+	@classmethod
+	def get(cls):
+		x, = cls.__desk.get()
+		return x
+
+def wstask(fun : Callable[P,Coroutine[None,None,T]]) -> Callable[P,asyncio.Future[T]]:
+	"""
+	This is a decorator that converts coroutines into shielded tasks running in the
+	active workspace's top level task group.
+	"""
+	@wraps(fun)
+	def wrapper(*args : P.args, **kwargs : P.kwargs):
+		return asyncio.shield(getWorkspace().getTaskGroup().create_task(fun(*args,**kwargs)))
+	return wrapper
+
+A = TypeVar("A", bound=Desk)
+
+class tool(Generic[A,P,T]):
+	"""
+	Decorator for a function in a desk class.
+	Invoking on the class is equivalent to invoking on the desk instance.
+	"""
+	def __init__(self, value : Callable[Concatenate[A,P],T]):
+		self.__value = value
+	
+	def __set_name__(self, owner, name):
+		self.__name = name
+		v = getattr(self.__value,"__set_name__",None)
+		if v is not None:
+			v(owner,name)
+	
+	def __get__(self, obj : A | None, type : Type[A]) -> Callable[P,T]:
+		if obj is None:
+			# Allow subclasses to override.
+			return getattr(type.get(),self.__name)
+		else:
+			# Allow value's descriptor protocol to take effect.
+			return self.__value.__get__(obj, type)
+
