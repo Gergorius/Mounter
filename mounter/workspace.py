@@ -1,132 +1,143 @@
 
-from typing import Generic, Type, TypeVar, List, ParamSpec, Callable, AsyncContextManager, Coroutine, Self, Concatenate
-from functools import wraps
+from typing import *
+from functools import wraps, partial
 from contextvars import ContextVar
-from contextlib import AsyncExitStack
-from asyncio import current_task, TaskGroup
+from contextlib import asynccontextmanager, nullcontext
+from asyncio import TaskGroup, EventLoop
+from enum import Enum
 import asyncio
 
 from .exceptions import MounterException
 
+A = TypeVar("A")
 P = ParamSpec("P")
-T = TypeVar("T")
+D = TypeVar("D", bound='Desk')
 
-_WORKSPACE : ContextVar[Workspace] = ContextVar("Workspace")
+class _DeskState(Enum):
+	DEFAULT : _DeskState
+	INITING : _DeskState
+	EXITING : _DeskState
 
-class _WorkspaceExitStack(AsyncExitStack):
-	def pop_all(self):
-		raise Exception("pop_all is disabled.")
-
-class Workspace(AsyncContextManager):
-	def __init__(self):
-		self.__exitStack = _WorkspaceExitStack()
-		self.__taskGroup = TaskGroup()
-		self.__isExiting = False
-	
-	async def __aenter__(self):
-		if _WORKSPACE.get(default=None) is not None:
-			raise MounterException("Already in a workspace.")
-		self.__task = current_task()
-		await self.__taskGroup.__aenter__()
-		self.__exitStack.enter_context(_WORKSPACE.set(self))
-		return self
-	
-	async def __aexit__(self, *args, **kwargs):
-		self.__isExiting = True
-		self.__exitStack.push_async_exit(self.__taskGroup)
-		return await self.__exitStack.__aexit__(*args, **kwargs)
-	
-	def isInMainTask(self):
-		return current_task() is self.__task
-	
-	def getExitStack(self) -> AsyncExitStack:
-		assert self.isInMainTask(), "Exit stack should only be used in the task that spawned it."
-		return self.__exitStack
-	
-	def getTaskGroup(self):
-		"""
-		Returns the top level task group of the workspace.
-		This task group will be the first to be closed in the context stack.
-		"""
-		return self.__taskGroup
-	
-	def isExiting(self):
-		return self.__isExiting
-
-def getWorkspace():
-	"""
-	Returns the active workspace instance.
-	"""
-	return _WORKSPACE.get()
-
-class Desk(Generic[P]):
-	def __init_subclass__(cls):
-		cls.__desk : ContextVar[List[Self]] = ContextVar(f"{cls.__name__} desk")
-	
-	def setup(*args : P.args, **kwargs : P.kwargs) -> AsyncContextManager[Self]:
-		"""
-		This should return an asynchronous context manager which yields
-		an instance of the class.
-		"""
-		raise NotImplementedError()
-
+class _DeskType(Protocol[P,D]):
+	_desk : ClassVar[ContextVar[D | _DeskState] | None]
 	@classmethod
-	async def init(cls, *args : P.args, **kwargs : P.kwargs) -> Self:
-		ws = getWorkspace()
-		assert not ws.isExiting() and ws.isInMainTask()
-		l : List[Self] | None = cls.__desk.get(default=None)
-		if l is None:
-			stack = ws.getExitStack()
-			l = []
-			stack.enter_context(cls.__desk.set(l))
+	def setup(cls, *args : P.args, **kwargs : P.kwargs) -> AsyncContextManager[D]: ...
 
-			context_manager : AsyncContextManager[Self] = cls.setup(*args, **kwargs)
-			x = await stack.enter_async_context(context_manager)
+class Desk:
+	_desk : ClassVar[ContextVar[Self | _DeskState] | None] = None
 
-			l.append(x)
-			stack.callback(l.clear)
+	def __init_subclass__(cls):
+		super().__init_subclass__()
+		if "_desk" not in cls.__dict__:
+			cls._desk = ContextVar(f"{cls.__name__} desk", _DeskState.DEFAULT)
+	
+	@classmethod
+	@asynccontextmanager
+	async def setup(cls) -> AsyncGenerator[Self]:
+		"""
+		Returns an asynchronous context manager that produces an instance of this class.
+
+		Do not call this directly. Use the init method instead.
+		"""
+		yield cls()
+	
+	@classmethod
+	@asynccontextmanager
+	async def init(cls : Type[_DeskType[P,D]], *args : P.args, **kwargs : P.kwargs) -> AsyncGenerator[D]:
+		cv = cls._desk
+		assert cv is not None
+		v = cv.get()
+		if _DeskState.DEFAULT == v:
+			cv.set(_DeskState.INITING)
+			async with cls.setup(*args,**kwargs) as result:
+				cv.set(result)
+				try:
+					yield result
+				finally:
+					cv.set(_DeskState.EXITING)
+		elif _DeskState.INITING == v:
+			raise Exception("Desk is currently initializing.")
+		elif _DeskState.EXITING == v:
+			raise Exception("Desk is currently exiting.")
 		else:
-			assert len(args) + len(kwargs) == 0, "Cannot call init with arguments after it was already initialized."
-			x, = l
-		
-		return x
+			assert len(args) + len(kwargs) == 0, "Only the first init call is allowed to specify arguments."
+			try:
+				yield cast(D,v)
+			finally:
+				assert cv.get() is v, "Context was concurrently cleared."
 	
 	@classmethod
 	def get(cls):
-		x, = cls.__desk.get()
-		return x
+		d = cls._desk.get()
+		assert not isinstance(d,_DeskState), "Must be inside desk context"
+		return d
+	
+	@classmethod
+	def isEntered(cls):
+		return _DeskState.DEFAULT != cls._desk.get()
 
-def wstask(fun : Callable[P,Coroutine[None,None,T]]) -> Callable[P,asyncio.Future[T]]:
-	"""
-	This is a decorator that converts coroutines into shielded tasks running in the
-	active workspace's top level task group.
-	"""
-	@wraps(fun)
-	def wrapper(*args : P.args, **kwargs : P.kwargs):
-		return asyncio.shield(getWorkspace().getTaskGroup().create_task(fun(*args,**kwargs)))
-	return wrapper
-
-A = TypeVar("A", bound=Desk)
-
-class tool(Generic[A,P,T]):
+class tool(Generic[D,P,A]):
 	"""
 	Decorator for a function in a desk class.
 	Invoking on the class is equivalent to invoking on the desk instance.
 	"""
-	def __init__(self, value : Callable[Concatenate[A,P],T]):
+	def __init__(self, value : Callable[Concatenate[D,P],A]):
 		self.__value = value
 	
-	def __set_name__(self, owner, name):
+	def __set_name__(self, owner : Type[D], name):
+		self.__owner = owner
 		self.__name = name
 		v = getattr(self.__value,"__set_name__",None)
 		if v is not None:
 			v(owner,name)
 	
-	def __get__(self, obj : A | None, type : Type[A]) -> Callable[P,T]:
-		if obj is None:
-			# Allow subclasses to override.
-			return getattr(type.get(),self.__name)
-		else:
-			# Allow value's descriptor protocol to take effect.
-			return self.__value.__get__(obj, type)
+	@overload
+	def __get__(self, obj : None, type : Type[D]) -> Self: ...
+	@overload
+	def __get__(self, obj : D, type : Type[D]) -> Callable[P,A]: ...
 
+	def __get__(self, obj : D | None, type : Type[D]) -> Callable[P,A]:
+		if obj is None:
+			return self
+		vd = getattr(self.__value,"__get__",None)
+		if vd is not None:
+			return vd(obj,type)
+		return partial(self.__value,obj)
+	
+	@property
+	def __call__(self):
+		return getattr(self.__owner.get(),self.__name)
+
+class TaskingDesk(Desk):
+	"""
+	A desk with a `TaskGroup` or `EventLoop` associated with it.
+
+	Allthough `TaskingDesk` can be used like any other `Desk`, it is highly recommended
+	to derive from it.
+	"""
+
+	def __init__(self, taskGroup : TaskGroup | EventLoop):
+		super().__init__()
+		self.__taskGroup = taskGroup
+	
+	@classmethod
+	@asynccontextmanager
+	async def setup(cls) -> AsyncGenerator[Self]:
+		async with TaskGroup() as group:
+			yield cls(group)
+	
+	@tool
+	def createTask(self, coro : Coroutine[Awaitable,None,A]):
+		return self.__taskGroup.create_task(coro)
+
+T = TypeVar("T", bound=TaskingDesk)
+
+def wstask(fun : Callable[Concatenate[T,P],Coroutine[Awaitable,None,A]]) -> Callable[Concatenate[T,P],Awaitable[A]]:
+	"""
+	This is a decorator that creates shielded tasks using `self`'s (which is expected
+	to be of type `TaskingDesk`) createTask function.
+	"""
+	@wraps(fun)
+	def wrapper(self : T, *args : P.args, **kwargs : P.kwargs):
+		return asyncio.shield(self.createTask(fun(self,*args,**kwargs)))
+	return wrapper

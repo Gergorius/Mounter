@@ -1,18 +1,16 @@
 
-from typing import Iterable, List, Tuple, Dict, Set, Generator
+from typing import *
 from contextlib import asynccontextmanager, nullcontext
 import asyncio
 import multiprocessing
 
+from .cmdspec import CmdSpec
 from .workspace import Desk, tool
 
 class SubprocessManager(Desk):
-	def __init__(self):
+	def __init__(self, **kwargs):
+		super().__init__(**kwargs)
 		self.__semaphore = asyncio.Semaphore(max(1,multiprocessing.cpu_count()))
-	
-	@asynccontextmanager
-	async def setup():
-		yield SubprocessManager()
 
 	@tool
 	@asynccontextmanager

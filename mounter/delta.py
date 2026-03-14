@@ -1,13 +1,14 @@
 
-from typing import Dict, TypeVar, Tuple, override, overload, Coroutine, Set
+from typing import *
 import hashlib
 import asyncio
 import os
 from pathlib import PurePath, Path
-
-from workspace import Desk, tool
 from contextlib import asynccontextmanager
-from persistence import Store, JSONObject, filterObject
+import typing
+
+from .workspace import TaskingDesk, tool
+from .persistence import Store, JSONObject, filterObject
 
 def compute_file_hash(path : Path):
 	dig = hashlib.md5()
@@ -25,9 +26,9 @@ class Checker():
 		self._checker = checker
 		self._store = store
 		self._revisions : Dict[object,int] = dict()
-		self._task : asyncio.Task = None
+		self._task : asyncio.Task | None = None
 		if "id" in self._store:
-			self._revisions[self._store.get("hash",None)] = self._store["id"]
+			self._revisions[self._store.get("hash",None)] = cast(int,self._store["id"])
 	
 	async def _computeHash(self):
 		raise NotImplementedError()
@@ -44,7 +45,7 @@ class Checker():
 		Starts refreshing without waiting for the result.
 		"""
 		if self._task is None:
-			self._task = self._checker._createTask(self._computeHash())
+			self._task = self._checker.createTask(self._computeHash())
 	
 	async def _refresh(self):
 		while True:
@@ -84,10 +85,10 @@ class PathChecker(Checker):
 	def __init__(self, checker, store, path : Path):
 		super().__init__(checker, store)
 		self._subpaths = ()
-		self._globCheckers = {}
-		self._observingGlobCheckers : Set[GlobChecker] = {}
+		self._globCheckers : Dict[str,GlobChecker] = {}
+		self._observingGlobCheckers : Set[GlobChecker] = set()
 		self._path = path
-		self._byteHash = None
+		self._byteHash : bytes | None = None
 	
 	@override
 	async def _computeHash(self):
@@ -141,14 +142,14 @@ class PathChecker(Checker):
 		"""
 		await self._refresh()
 		if self._byteHash is None:
-			self._byteHash = bytes.fromhex(self._store["hash"])
+			self._byteHash = bytes.fromhex(cast(str,self._store["hash"]))
 		return self._byteHash
 	
 	def _getGlobChecker(self, glob : str) -> GlobChecker:
 		if glob not in self._globCheckers:
 			if "globs" not in self._store:
 				self._store["globs"] = {}
-			d = self._store["globs"]
+			d = cast(Dict[str,Dict[str,JSONObject]],self._store["globs"])
 			if glob not in d:
 				d[glob] = {}
 			self._globCheckers[glob] = GlobChecker(d[glob],self,glob)
@@ -191,7 +192,7 @@ class GlobChecker(Checker):
 		
 		self._store["hash"] = dig.hexdigest()
 
-class FileDeltaChecker(Desk):
+class FileDeltaChecker(TaskingDesk):
 	"""
 	For the purposes of this documentation a "PathSet" is an absolute path
 	optionally paired with a glob pattern.
@@ -219,17 +220,16 @@ class FileDeltaChecker(Desk):
 		".git"
 	]
 
-	def __init__(self, data : Dict[str,JSONObject], taskGroup : asyncio.TaskGroup = None):
-		
+	def __init__(self, data : Dict[str,JSONObject]):
+		self.__finalizeCalled = False
 		self.__checkers : Dict[Path,PathChecker] = dict()
-		self.__checkersByVersion : Dict[int,PathChecker] = dict()
+		self.__checkersByVersion : Dict[int,Checker] = dict()
 		self.__data = data
-		self.__taskGroup = taskGroup
 
 		if "items" not in self.__data:
 			self.__data["items"] = {}
 		
-		self.__items : Dict[str,Dict[str,JSONObject]] = self.__data["items"]
+		self.__items : Dict[str,Dict[str,JSONObject]] = cast(Dict[str,Dict[str,JSONObject]],self.__data["items"])
 
 		for (k,v) in self.__items.items():
 			pc = None
@@ -237,44 +237,32 @@ class FileDeltaChecker(Desk):
 				pc = self._lookupCheckerByPath(Path(k))
 				for v in pc._getAllVersions():
 					self.__checkersByVersion[v] = pc
-				for (g,d) in v.get("globs",{}).items():
+				for (g,d) in cast(Dict[str,Dict[str,JSONObject]],v.get("globs",{})).items():
 					if "id" in d:
 						gc = pc._getGlobChecker(g)
 						for v in gc._getAllVersions():
 							self.__checkersByVersion[v] = gc
 	
+	@classmethod
 	@asynccontextmanager
-	async def setup():
-		store = await Store.init()
-		tg = asyncio.TaskGroup()
-		dc = FileDeltaChecker(store[__file__], tg)
-		try:
-			async with tg:
-				yield dc
-		finally:
-			dc.__finalize()
-
-	def _createTask(self, coro : Coroutine) -> asyncio.Task:
-		if self.__taskGroup is None:
-			return asyncio.create_task(coro)
-		else:
-			return self.__taskGroup.create_task(coro)
+	async def setup(cls) -> AsyncGenerator[Self]:
+		async with Store.init() as store:
+			data = store[__file__]
+			val = cls(data)
+			try:
+				yield val
+			finally:
+				filterObject(data, lambda _, v: v in [{},None])
 
 	def _isIgnored(self, path : Path):
 		return any(i in path.parts for i in FileDeltaChecker.__ignored)
 
 	def _reserveVersion(self, ch : Checker):
-		v = self.__data.get("counter",None)
+		v = cast(int,self.__data.get("counter",0))
 		self.__data["counter"] = v + 1
 		self.__checkersByVersion[v] = ch
 		return v
 
-	def __finalize(self):
-		filterObject(self.__data, lambda o: o in [{},None])
-		self.__checkers = None
-		self.__items = None
-		self.__data = None
-	
 	def _lookupCheckerByPath(self, path : Path):
 		pco = self.__checkers.get(path,None)
 		if pco is None:
@@ -289,7 +277,8 @@ class FileDeltaChecker(Desk):
 		return self._lookupCheckerByPath(path)._getGlobChecker(glob)
 	
 	@tool
-	async def query(self, path: Path, glob : str = ...):
+	async def query(self, path: Path, glob : str | ellipsis = ...):
+		assert not self.__finalizeCalled
 		path = Path(path).absolute()
 		if glob is ...:
 			checker = self._lookupCheckerByPath(path)
@@ -299,18 +288,28 @@ class FileDeltaChecker(Desk):
 	
 	@tool
 	async def test(self, version : int):
+		assert not self.__finalizeCalled
 		c = self.__checkersByVersion.get(version,None)
 		return c is not None and await c._checkVersion(version)
 	
 	@tool
-	def clear(self, path : Path):
+	def clear(self, path : Path, recursive : bool = False):
 		"""
-		Clears the cache for the specified path.
-		The next query on the path will re-evaluate the state.
-		An exception will be thrown in any query happening concurrently.
+		Signals to the delta checker that the state of the path has been modified.
 		"""
+
+		assert not self.__finalizeCalled
+
+		# Normally this function shouldn't be needed.
+		# We should not be querying a path before we create or modify them.
+		# But I anticipate it could happen.
+
 		path = Path(path).absolute()
-		pco = self.__checkers.get(path,None)
-		if pco is not None:
-			pco._clear()
-	
+		if recursive:
+			for (p,i) in self.__checkers.items():
+				if p.is_relative_to(path):
+					i._clear()
+		else:
+			pco = self.__checkers.get(path,None)
+			if pco is not None:
+				pco._clear()

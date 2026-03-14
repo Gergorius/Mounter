@@ -2,5 +2,7 @@
 	"editor.indentSize": "tabSize",
 	"terminal.integrated.enablePersistentSessions": false,
 	"java.dependency.packagePresentation": "hierarchical",
-	"editor.insertSpaces": false
+	"editor.insertSpaces": false,
+	"mypy-type-checker.importStrategy": "fromEnvironment",
+	"python.analysis.extraPaths": ["."]
 }

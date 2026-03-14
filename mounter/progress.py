@@ -1,6 +1,6 @@
 
+from typing import *
 from contextvars import ContextVar
-from typing import ContextManager, List
 from enum import Enum
 from contextlib import asynccontextmanager
 import itertools
@@ -8,7 +8,7 @@ import shutil
 import asyncio
 
 from .exceptions import MounterException
-from .workspace import Desk
+from .workspace import Desk, tool
 
 class ProgressUnitState(Enum):
 	PENDING = 0
@@ -76,8 +76,8 @@ class ProgressUnit():
 		super().__init__()
 		self.__state : ProgressUnitState = ProgressUnitState.PENDING
 		self.__r = changeListener
-		self.__name = None
-		self._pid = None
+		self.__name : str | None = None
+		self._pid : int | None = None
 	
 	def setName(self, name : str):
 		self.__name = name
@@ -121,15 +121,16 @@ class ProgressUnit():
 			else:
 				self._setState(ProgressUnitState.FAILED)
 
-PROGRESS_MODE = ContextVar(default=ProgressMode.SHORT_DISPLAY)
+PROGRESS_MODE : ContextVar[ProgressMode] = ContextVar("Progress mode",default=ProgressMode.SHORT_DISPLAY)
 
-class Progress:
-	def __init__(self, context) -> None:
-		super().__init__(context)
+class Progress(Desk):
+	def __init__(self, **kwargs) -> None:
+		super().__init__(**kwargs)
 		self.__sequence : List[ProgressUnit] = []
 		self.__displayMode = PROGRESS_MODE.get()
 		self.__counter = 0
 	
+	@tool
 	def register(self):
 		unit = ProgressUnit(self.__onUnitChange)
 		self.__sequence.append(unit)
@@ -236,18 +237,3 @@ class Progress:
 					count = "All"
 				reports.append(f"{count} {n}")
 		print(f", ".join(reports) + ".")
-
-@Desk
-@asynccontextmanager
-async def _progress():
-	p = Progress()
-	try:
-		yield p
-	finally:
-		p.printFinalStatistics()
-
-async def initProgress():
-	await _progress.setup()
-
-def createProgressUnit():
-	return _progress.get().register()
