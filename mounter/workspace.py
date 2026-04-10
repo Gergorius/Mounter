@@ -18,10 +18,8 @@ class _DeskState(Enum):
 	INITING : _DeskState
 	EXITING : _DeskState
 
-class _DeskType(Protocol[P,D]):
-	_desk : ClassVar[ContextVar[D | _DeskState] | None]
-	@classmethod
-	def setup(cls, *args : P.args, **kwargs : P.kwargs) -> AsyncContextManager[D]: ...
+def _asynccontextmanager(fun : Callable[P,AsyncGenerator[A]]) -> Callable[P,AsyncContextManager[A]]:
+	return asynccontextmanager(fun)
 
 class Desk:
 	_desk : ClassVar[ContextVar[Self | _DeskState] | None] = None
@@ -29,10 +27,10 @@ class Desk:
 	def __init_subclass__(cls):
 		super().__init_subclass__()
 		if "_desk" not in cls.__dict__:
-			cls._desk = ContextVar(f"{cls.__name__} desk", _DeskState.DEFAULT)
+			cls._desk = ContextVar(f"{cls.__name__} desk", default=_DeskState.DEFAULT)
 	
 	@classmethod
-	@asynccontextmanager
+	@_asynccontextmanager
 	async def setup(cls) -> AsyncGenerator[Self]:
 		"""
 		Returns an asynchronous context manager that produces an instance of this class.
@@ -42,14 +40,14 @@ class Desk:
 		yield cls()
 	
 	@classmethod
-	@asynccontextmanager
-	async def init(cls : Type[_DeskType[P,D]], *args : P.args, **kwargs : P.kwargs) -> AsyncGenerator[D]:
+	@_asynccontextmanager
+	async def init(cls : Type[Self]) -> AsyncGenerator[Self]:
 		cv = cls._desk
 		assert cv is not None
 		v = cv.get()
 		if _DeskState.DEFAULT == v:
 			cv.set(_DeskState.INITING)
-			async with cls.setup(*args,**kwargs) as result:
+			async with cls.setup() as result:
 				cv.set(result)
 				try:
 					yield result
@@ -60,20 +58,21 @@ class Desk:
 		elif _DeskState.EXITING == v:
 			raise Exception("Desk is currently exiting.")
 		else:
-			assert len(args) + len(kwargs) == 0, "Only the first init call is allowed to specify arguments."
 			try:
-				yield cast(D,v)
+				yield cast(Self,v)
 			finally:
 				assert cv.get() is v, "Context was concurrently cleared."
 	
 	@classmethod
 	def get(cls):
+		assert cls._desk is not None
 		d = cls._desk.get()
 		assert not isinstance(d,_DeskState), "Must be inside desk context"
 		return d
 	
 	@classmethod
 	def isEntered(cls):
+		assert cls._desk is not None
 		return _DeskState.DEFAULT != cls._desk.get()
 
 class tool(Generic[D,P,A]):
@@ -91,11 +90,6 @@ class tool(Generic[D,P,A]):
 		if v is not None:
 			v(owner,name)
 	
-	@overload
-	def __get__(self, obj : None, type : Type[D]) -> Self: ...
-	@overload
-	def __get__(self, obj : D, type : Type[D]) -> Callable[P,A]: ...
-
 	def __get__(self, obj : D | None, type : Type[D]) -> Callable[P,A]:
 		if obj is None:
 			return self
@@ -105,7 +99,7 @@ class tool(Generic[D,P,A]):
 		return partial(self.__value,obj)
 	
 	@property
-	def __call__(self):
+	def __call__(self) -> Callable[P,A]:
 		return getattr(self.__owner.get(),self.__name)
 
 class TaskingDesk(Desk):
@@ -121,7 +115,7 @@ class TaskingDesk(Desk):
 		self.__taskGroup = taskGroup
 	
 	@classmethod
-	@asynccontextmanager
+	@_asynccontextmanager
 	async def setup(cls) -> AsyncGenerator[Self]:
 		async with TaskGroup() as group:
 			yield cls(group)

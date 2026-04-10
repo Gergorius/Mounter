@@ -24,26 +24,24 @@ def isCurrentContext(c : Context):
 class compose(Generic[A,Z]):
 	__functions : Tuple
 	
-	if TYPE_CHECKING:
-		@overload # type: ignore
-		def __new__(cls, a : Callable[[A],Z]) -> Callable[[A],Z]: ... # type: ignore
-		@overload
-		def __new__(cls, a : Callable[[B],Z], b : Callable[[A],B]) -> Callable[[A],Z]: ... # type: ignore
-		@overload
-		def __new__(cls, a : Callable[[C],Z], b : Callable[[B],C], c : Callable[[A],B]) -> Callable[[A],Z]: ... # type: ignore
-		@overload
-		def __new__(cls, a : Callable[[D],Z], b : Callable[[C],D], c : Callable[[B],C], d : Callable[[A],B]) -> Callable[[A],Z]: ... # type: ignore
-
 	@overload
+	def __new__(cls, a : Callable[[B],Z], b : Callable[[A],B]) -> Self: ...
+	@overload
+	def __new__(cls, a : Callable[[C],Z], b : Callable[[B],C], c : Callable[[A],B]) -> Self: ...
+	@overload
+	def __new__(cls, a : Callable[[D],Z], b : Callable[[C],D], c : Callable[[B],C], d : Callable[[A],B]) -> Self: ...
+
 	def __new__(cls, *arg):
-		l = []
+		l : List[Callable] = []
 		for f in arg:
 			if type(f) == compose:
 				l.extend(f.__functions)
+			else:
+				l.append(f)
 		if len(l) == 1: return l[0]
-		x = super().__new__(cls)
-		x.__functions = arg
-		return x
+		self = super().__new__(cls)
+		self.__functions = arg
+		return self
 
 	def __call__(self, x : A) -> Z:
 		for f in reversed(self.__functions):
@@ -145,14 +143,15 @@ class event(Generic[P]):
 			else:
 				i += 1
 
-class singleton(Generic[T]):
+class singleton(Generic[A,T]):
 	"""
 	On accessing the decorated method: It is called and then subsequently replaced with the result.
+	Also, usage through an object is the same as usage through the class.
 	"""
-	def __init__(self, fun : Callable[[],T]):
+	def __init__(self, fun : Callable[[Type[A]],T]):
 		self.__fun = fun
 	
-	def __set_name__(self, owner, name : str):
+	def __set_name__(self, owner : Type[A], name : str):
 		self.__owner = owner
 		self.__name = name
 		sn = getattr(self.__fun,"__set_name__",None)
@@ -160,7 +159,7 @@ class singleton(Generic[T]):
 			sn(owner, name)
 	
 	def __get__(self, obj, owner) -> T:
-		res = self.__fun()
+		res = self.__fun(self.__owner)
 		setattr(self.__owner, self.__name, res)
 		return res
 

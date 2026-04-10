@@ -4,5 +4,6 @@
 	"java.dependency.packagePresentation": "hierarchical",
 	"editor.insertSpaces": false,
 	"mypy-type-checker.importStrategy": "fromEnvironment",
+	"mypy-type-checker.args": ["--check-untyped-defs"],
 	"python.analysis.extraPaths": ["."]
 }

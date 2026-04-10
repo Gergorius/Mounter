@@ -40,20 +40,21 @@ class Checker():
 		if h in self._revisions:
 			self._store["id"] = self._revisions[h]
 
-	def _refreshLater(self):
+	def _refreshLater(self) -> asyncio.Task:
 		"""
 		Starts refreshing without waiting for the result.
 		"""
 		if self._task is None:
 			self._task = self._checker.createTask(self._computeHash())
+		return self._task
 	
 	async def _refresh(self):
 		while True:
-			self._refreshLater()
-			if self._task.done():
-				self._task.result()
+			task = self._refreshLater()
+			if task.done():
+				task.result()
 				return
-			await asyncio.shield(self._task)
+			await asyncio.shield(task)
 			# At this point it is possible that _clear has cleared the task.
 			# We must ensure we only return when a completed task is present.
 	
@@ -65,15 +66,16 @@ class Checker():
 		await self._refresh()
 		h = self._store.get("hash", None)
 		if h not in self._revisions:
-			self._revisions[h] = self._checker._reserveVersion()
+			self._revisions[h] = self._checker._reserveVersion(self)
 		return self._revisions[h]
 
 	def _getAllVersions(self):
 		return self._revisions.values()
 	
 	def _clear(self):
-		self._task.cancel("Checker is being cleared.")
-		self._task = None
+		if self._task is not None:
+			self._task.cancel("Checker is being cleared.")
+			self._task = None
 	
 	def __hash__(self):
 		return id(self)
@@ -221,7 +223,7 @@ class FileDeltaChecker(TaskingDesk):
 	]
 
 	def __init__(self, data : Dict[str,JSONObject]):
-		self.__finalizeCalled = False
+		self.__finalizing = False
 		self.__checkers : Dict[Path,PathChecker] = dict()
 		self.__checkersByVersion : Dict[int,Checker] = dict()
 		self.__data = data
@@ -252,6 +254,7 @@ class FileDeltaChecker(TaskingDesk):
 			try:
 				yield val
 			finally:
+				val.__finalizing = True
 				filterObject(data, lambda _, v: v in [{},None])
 
 	def _isIgnored(self, path : Path):
@@ -278,7 +281,7 @@ class FileDeltaChecker(TaskingDesk):
 	
 	@tool
 	async def query(self, path: Path, glob : str | ellipsis = ...):
-		assert not self.__finalizeCalled
+		assert not self.__finalizing
 		path = Path(path).absolute()
 		if glob is ...:
 			checker = self._lookupCheckerByPath(path)
@@ -288,7 +291,7 @@ class FileDeltaChecker(TaskingDesk):
 	
 	@tool
 	async def test(self, version : int):
-		assert not self.__finalizeCalled
+		assert not self.__finalizing
 		c = self.__checkersByVersion.get(version,None)
 		return c is not None and await c._checkVersion(version)
 	
@@ -298,7 +301,7 @@ class FileDeltaChecker(TaskingDesk):
 		Signals to the delta checker that the state of the path has been modified.
 		"""
 
-		assert not self.__finalizeCalled
+		assert not self.__finalizing
 
 		# Normally this function shouldn't be needed.
 		# We should not be querying a path before we create or modify them.

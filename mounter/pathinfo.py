@@ -31,13 +31,6 @@ class PathLock(Desk):
 			finally:
 				pl.__finalize()
 	
-	@overload
-	@tool
-	def reserve(self,p : Path) -> None: ...
-	@overload
-	@tool
-	def reserve(self,p : Path,key : str) -> Dict[str,JSONObject]: ...
-	
 	@tool
 	def reserve(self,p : Path,key : str | ellipsis = ...) -> Dict[str,JSONObject] | None:
 		"""
@@ -62,6 +55,7 @@ class PathLock(Desk):
 	
 	@tool
 	async def copy(self,source : Path,target : Path):
+		u = self.reserve
 		x = cast(Dict[str,JSONObject],self.reserve(target,__file__))
 		v = await FileDeltaChecker.query(source)
 		if x.get("v",None) != v or not target.exists():
