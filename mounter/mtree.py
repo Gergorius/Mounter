@@ -7,15 +7,7 @@ from .exceptions import MounterException
 class Addable(Protocol):
 	def __add__(l : Self,r : Self) -> Self: ...
 
-T = TypeVar('T', covariant=True)
-K = TypeVar('K', contravariant=True)
-V = TypeVar('V', covariant=True, bound=Addable)
-
-class MTree(ABC, Generic[T], Iterable[T]):
-	"""
-	`MTree` is a class of immutable data structures that have specialised behaviours for addition.
-	The behaviour depends on the structure.
-	"""
+class IAddable(ABC):
 	@abstractmethod
 	def __add__(l : Self,r : Self) -> Self: ...
 
@@ -25,7 +17,17 @@ class MTree(ABC, Generic[T], Iterable[T]):
 		"""
 		Should be True if the + operator is idempotent over this object. That is, x + x == x.
 		"""
-	
+
+T = TypeVar('T', covariant=True)
+K = TypeVar('K', contravariant=True)
+V = TypeVar('V', covariant=True, bound=Addable)
+
+class MTree(IAddable, Generic[T], Iterable[T]):
+	"""
+	`MTree` is a class of immutable data structures that have specialised behaviours for addition.
+	The behaviour depends on the structure.
+	"""
+
 	@abstractmethod
 	def __iter__(self) -> Iterator[T]: ...
 	
@@ -36,7 +38,7 @@ class MTree(ABC, Generic[T], Iterable[T]):
 	def __hash__(self): ...
 
 def isIdempotent(value : Addable) -> bool:
-	if isinstance(value,MTree):
+	if isinstance(value,IAddable):
 		return value.idempotent
 	else:
 		return value + value == value

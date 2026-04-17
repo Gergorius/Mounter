@@ -6,6 +6,9 @@ from ...workspace import Desk, tool
 from ...misc import once
 from ...subprocess import CmdSpec
 
+def __map(fun, iter : Iterable):
+	return (fun(i) for i in iter)
+
 class Compiler(Desk):
 	@classmethod
 	def init(cls) -> AsyncContextManager[Self]:
@@ -42,7 +45,7 @@ class GNULike(Compiler):
 	
 	@tool
 	def include(self,*directories) -> CmdSpec:
-		return self._options(__CAT_PRE,{("-I",k) : Const("-I",k) for k in __strs(directories)})
+		return self._options(__CAT_PRE,{("-I",k) : Const("-I",k) for k in __map(Path,directories)})
 
 	# If we are not running stages, the args corresponding to those stages must be empty.
 	# Limiting to one input when not linking is up for debate.
@@ -69,26 +72,23 @@ class GNULike(Compiler):
 
 	@tool
 	def input(self, *inputs) -> CmdSpec:
-		return self._build(inputs=Group({k : Const(k) for k in __strs(inputs)}))
+		return self._build(inputs=Group({k : Const(Path(k)) for k in inputs}))
 	
 	@tool
 	def output(self, outputPath) -> CmdSpec:
-		return self._options(__CAT_GENERAL, {"-o" : Const("-o", str(outputPath))})
+		return self._options(__CAT_GENERAL, {"-o" : Const("-o", Path(outputPath))})
 	
 	@tool
 	def enableWarnings(self, *warnings) -> CmdSpec:
-		return self._options(__CAT_GENERAL, {("-W",x) : Const(f"-W{x}") for x in __strs(warnings)})
+		return self._options(__CAT_GENERAL, {("-W",x) : Const(f"-W{x}") for x in __map(str,warnings)})
 	
 	@tool
 	def disableWarnings(self, *warnings) -> CmdSpec:
-		return self._options(__CAT_GENERAL, {("-W",x) : Const(f"-Wno-{x}") for x in __strs(warnings)})
+		return self._options(__CAT_GENERAL, {("-W",x) : Const(f"-Wno-{x}") for x in __map(str,warnings)})
 	
 	@tool
 	def std(self, version : int = -2, gnu : bool = False) -> CmdSpec:
-		return self._options(__CAT_GENERAL, {"-std" : _ClangSTDOption(version,gnu)})
-
-def __strs(iter : Iterable):
-	for i in iter: yield str(i)
+		return self._options(__CAT_GENERAL, {"-std" : _GnuSTDOption(version,gnu)})
 
 class ClangCompiler(GNULike):
 
@@ -107,7 +107,7 @@ __CAT_COMP = "com"
 __CAT_ASS  = "ass"
 __CAT_LINK = "link"
 
-class _ClangSTDOption(MTree[str]):
+class _GnuSTDOption(MTree[str]):
 	__version : int
 	__gnu : bool
 	__strVal : str | None = None
@@ -128,9 +128,9 @@ class _ClangSTDOption(MTree[str]):
 		yield self.__strVal
 	
 	def __add__(l, r):
-		if not isinstance(r,_ClangSTDOption): return NotImplemented
+		if not isinstance(r,_GnuSTDOption): return NotImplemented
 		if l is r: return l
-		return _ClangSTDOption(max(l.__version,r.__version),(l.__gnu or r.__gnu))
+		return _GnuSTDOption(max(l.__version,r.__version),(l.__gnu or r.__gnu))
 	
 	def __hash__(self):
 		return hash((self.__version,self.__gnu))
